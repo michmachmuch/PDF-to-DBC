@@ -5,3 +5,4 @@ __pycache__/
 *.p2d.json
 build/
 dist/
+output/
