@@ -18,16 +18,33 @@ from .parser import DocumentParser, text_numbering
 from .pdf_extract import extract_blocks
 
 
-def load_pdf(path: str, progress: Optional[Callable[[int, int], None]] = None) -> Document:
-    blocks = extract_blocks(path, progress)
+# Aandeel van elke fase in de voortgang van één bestand
+READ_SHARE = 0.85      # pagina's lezen (tabellen en tekst)
+PARSE_SHARE = 0.10     # tabellen analyseren
+
+
+def load_pdf(path: str,
+             progress: Optional[Callable[[float, str], None]] = None) -> Document:
+    """Lees één PDF. `progress(fractie 0..1, omschrijving)` wordt tussendoor
+    aangeroepen; die functie mag een exceptie gooien om het inlezen te stoppen."""
+    def report(frac: float, text: str) -> None:
+        if progress:
+            progress(min(max(frac, 0.0), 1.0), text)
+
+    report(0.0, "openen")
+    blocks = extract_blocks(
+        path, lambda i, n: report(READ_SHARE * i / max(n, 1), f"pagina {i} van {n}"))
+    report(READ_SHARE, "tabellen analyseren")
     doc = Document(path=path, name=os.path.basename(path))
     parser = DocumentParser(doc)
     parser.parse(blocks)
+    report(READ_SHARE + PARSE_SHARE, "waarden berekenen")
     doc.text_numbering = text_numbering(parser)
     determine_numbering(doc, doc.text_numbering)
     normalize_document(doc)
     if not doc.messages:
         doc.warnings.append("Geen berichten of signalen gevonden in dit document")
+    report(1.0, "klaar")
     return doc
 
 

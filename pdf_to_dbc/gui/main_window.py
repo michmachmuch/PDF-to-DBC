@@ -6,11 +6,14 @@ import os
 import sys
 import traceback
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal
+import time
+
+from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QBrush
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog,
                                QHeaderView, QInputDialog, QLabel, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressDialog, QSplitter,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QSplitter,
                                QTableWidget, QTableWidgetItem, QToolBar, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -29,11 +32,16 @@ SIG_STATUS_COL = {3: "start_bit", 4: "length", 5: "resolution", 6: "offset", 7: 
                   8: "maximum"}
 
 
+class LoadCancelled(Exception):
+    pass
+
+
 class LoadWorker(QObject):
-    progress = Signal(str, int, int)
+    # bestandsindex, aantal bestanden, naam, fractie van dit bestand (0..1), fase
+    progress = Signal(int, int, str, float, str)
     loaded = Signal(object)
     failed = Signal(str, str)
-    finished = Signal()
+    finished = Signal(bool)     # True = gestopt door gebruiker
 
     def __init__(self, paths: list[str]):
         super().__init__()
@@ -41,16 +49,25 @@ class LoadWorker(QObject):
         self.cancel = False
 
     def run(self):
-        for path in self.paths:
+        n = len(self.paths)
+        for index, path in enumerate(self.paths):
             if self.cancel:
                 break
             name = os.path.basename(path)
+
+            def report(frac: float, text: str, index=index, name=name):
+                if self.cancel:
+                    raise LoadCancelled()
+                self.progress.emit(index, n, name, frac, text)
+
             try:
-                doc = load_pdf(path, lambda i, n, name=name: self.progress.emit(name, i, n))
+                doc = load_pdf(path, report)
                 self.loaded.emit(doc)
+            except LoadCancelled:
+                break
             except Exception as exc:  # pragma: no cover - afhankelijk van PDF
                 self.failed.emit(name, f"{exc}\n{traceback.format_exc(limit=3)}")
-        self.finished.emit()
+        self.finished.emit(self.cancel)
 
 
 class MainWindow(QMainWindow):
@@ -65,12 +82,15 @@ class MainWindow(QMainWindow):
         tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.addToolBar(tb)
 
+        self._edit_actions: list[QAction] = []
+
         def act(text, slot, tip=""):
             a = QAction(text, self)
             a.triggered.connect(slot)
             if tip:
                 a.setToolTip(tip)
             tb.addAction(a)
+            self._edit_actions.append(a)
             return a
 
         act("PDF's toevoegen", self.add_pdfs, "Eén of meer PDF's inlezen")
@@ -119,6 +139,21 @@ class MainWindow(QMainWindow):
         legend = QLabel(legend_html())
         layout.addWidget(legend)
         self.setCentralWidget(central)
+
+        # Voortgangsbalk onderin (alleen zichtbaar tijdens het inlezen)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setMinimumWidth(520)
+        self.progress_bar.hide()
+        self.stop_button = QPushButton("Stoppen")
+        self.stop_button.setToolTip("Inlezen stoppen; al ingelezen PDF's blijven staan")
+        self.stop_button.clicked.connect(self.cancel_load)
+        self.stop_button.hide()
+        self.statusBar().addPermanentWidget(self.progress_bar, 1)
+        self.statusBar().addPermanentWidget(self.stop_button)
+        self._worker = None
+        self._thread = None
         self.statusBar().showMessage("Voeg PDF's toe om te beginnen.")
 
     # ------------------------------------------------------------ helpers
@@ -228,47 +263,93 @@ class MainWindow(QMainWindow):
         if paths:
             self.load_paths(paths)
 
+    @property
+    def loading(self) -> bool:
+        return self._worker is not None
+
     def load_paths(self, paths: list[str], interactive: bool = True):
-        dlg = QProgressDialog("PDF's inlezen...", "Stoppen", 0, 100, self)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
+        if self.loading:
+            QMessageBox.information(self, "Bezig", "Er worden al PDF's ingelezen.")
+            return
+        self._interactive = interactive
+        self._load_started = time.monotonic()
+        self._load_count = 0
         worker = LoadWorker(paths)
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
+        # Slots zijn methodes van dit venster: Qt roept ze in de GUI-thread aan
+        worker.progress.connect(self._on_load_progress)
+        worker.loaded.connect(self._on_doc_loaded)
+        worker.failed.connect(self._on_load_failed)
+        worker.finished.connect(self._on_load_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(thread.deleteLater)
+        self._worker, self._thread = worker, thread
 
-        def on_progress(name, i, n):
-            dlg.setLabelText(f"{name}: pagina {i} van {n}")
-            dlg.setMaximum(n)
-            dlg.setValue(i)
-
-        def on_loaded(doc: Document):
-            self.project.documents.append(doc)
-            n_sig = sum(len(m.signals) for m in doc.messages)
-            self.info(f"{doc.name}: {len(doc.messages)} berichten, {n_sig} signalen. "
-                      f"Telling byte {'0-7' if doc.byte_base == 0 else '1-8'}, bit "
-                      f"{'0-7' if doc.bit_base == 0 else '1-8'} (bepaald via: {doc.numbering_source}"
-                      f"{'; ' + doc.numbering_evidence if doc.numbering_evidence else ''})")
-            for w in doc.warnings:
-                self.info(f"  ! {w}")
-
-        def on_failed(name, err):
-            self.info(f"FOUT bij {name}: {err}")
-
-        def on_finished():
-            dlg.close()
-            thread.quit()
-            self.refresh()
-            if interactive:
-                self.after_load()
-
-        worker.progress.connect(on_progress)
-        worker.loaded.connect(on_loaded)
-        worker.failed.connect(on_failed)
-        worker.finished.connect(on_finished)
-        dlg.canceled.connect(lambda: setattr(worker, "cancel", True))
-        self._thread = (thread, worker)
+        for a in self._edit_actions:
+            a.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat(f"%p%  –  {len(paths)} PDF('s) inlezen...")
+        self.progress_bar.show()
+        self.stop_button.setEnabled(True)
+        self.stop_button.show()
+        self.statusBar().clearMessage()
         thread.start()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._thread is not None:
+            self._worker.cancel = True
+            self._thread.quit()
+            self._thread.wait(10000)
+        super().closeEvent(event)
+
+    def cancel_load(self):
+        if self._worker is not None:
+            self._worker.cancel = True
+            self.stop_button.setEnabled(False)
+            self.progress_bar.setFormat(self.progress_bar.format() + "  –  stoppen...")
+
+    @Slot(int, int, str, float, str)
+    def _on_load_progress(self, index: int, total: int, name: str, frac: float, stage: str):
+        overall = (index + frac) / max(total, 1)
+        self.progress_bar.setValue(int(overall * 1000))
+        self.progress_bar.setFormat(
+            f"%p%  –  bestand {index + 1} van {total}: {name}  –  {stage}")
+
+    @Slot(object)
+    def _on_doc_loaded(self, doc: Document):
+        self.project.documents.append(doc)
+        self._load_count += 1
+        n_sig = sum(len(m.signals) for m in doc.messages)
+        self.info(f"{doc.name}: {len(doc.messages)} berichten, {n_sig} signalen. "
+                  f"Telling byte {'0-7' if doc.byte_base == 0 else '1-8'}, bit "
+                  f"{'0-7' if doc.bit_base == 0 else '1-8'} (bepaald via: {doc.numbering_source}"
+                  f"{'; ' + doc.numbering_evidence if doc.numbering_evidence else ''})")
+        for w in doc.warnings:
+            self.info(f"  ! {w}")
+        self.refresh_docs()   # al ingelezen documenten zijn direct te bekijken
+
+    @Slot(str, str)
+    def _on_load_failed(self, name: str, err: str):
+        self.info(f"FOUT bij {name}: {err}")
+
+    @Slot(bool)
+    def _on_load_finished(self, cancelled: bool):
+        self._worker = None
+        self._thread = None
+        self.progress_bar.hide()
+        self.stop_button.hide()
+        for a in self._edit_actions:
+            a.setEnabled(True)
+        self.refresh()
+        seconds = time.monotonic() - self._load_started
+        verb = "gestopt na" if cancelled else "klaar:"
+        text = f"Inlezen {verb} {self._load_count} PDF('s) in {seconds:.1f} s."
+        self.info(text)
+        self.statusBar().showMessage(text + "  " + self.statusBar().currentMessage(), 15000)
+        if self._interactive and not cancelled:
+            self.after_load()
 
     def after_load(self):
         if self.project.open_problem_count() > 0:
