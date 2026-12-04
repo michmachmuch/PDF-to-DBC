@@ -101,3 +101,21 @@ Met *Project opslaan/openen* (`.p2d.json`) bewaar je correcties en samenvoeg-keu
 pip install pytest reportlab cantools
 python -m pytest tests
 ```
+
+## Windows-versie (.exe)
+
+Bij elke push bouwt GitHub Actions (`.github/workflows/windows-exe.yml`) op Windows één
+los bestand `PDF-naar-DBC.exe`. De workflow draait eerst de tests, start daarna de exe met
+een zelftest, en publiceert hem bij **Releases** (`windows-build-<nummer>`) en als artifact.
+De exe heeft geen Python of installatie nodig.
+
+Zelf bouwen op een Windows-pc:
+
+```bat
+pip install -r requirements.txt pyinstaller
+python -m PyInstaller --noconfirm --clean pdf-naar-dbc.spec
+rem resultaat: dist\PDF-naar-DBC.exe
+```
+
+Let op: Windows SmartScreen kan bij de eerste start waarschuwen, omdat de exe niet
+digitaal ondertekend is. Kies dan *Meer informatie → Toch uitvoeren*.

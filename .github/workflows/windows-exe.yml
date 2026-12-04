@@ -1,0 +1,59 @@
+name: Windows .exe bouwen
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["README.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Afhankelijkheden installeren
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest reportlab cantools
+
+      - name: Tests
+        run: python -m pytest tests -q
+
+      - name: Exe bouwen (PyInstaller, één bestand)
+        run: python -m PyInstaller --noconfirm --clean pdf-naar-dbc.spec
+
+      - name: Zelftest van de gebouwde exe
+        shell: pwsh
+        run: |
+          python tests/make_samples.py samples
+          $p = Start-Process -FilePath "dist\PDF-naar-DBC.exe" `
+               -ArgumentList "--selftest","samples\voorbeeld2_at1t1i1.pdf","selftest.dbc" `
+               -Wait -PassThru
+          Get-Content selftest.dbc.log
+          if ($p.ExitCode -ne 0 -or -not (Test-Path selftest.dbc)) { throw "Zelftest mislukt ($($p.ExitCode))" }
+          Get-Item dist\PDF-naar-DBC.exe | Select-Object Name, Length
+
+      - name: Exe als artifact bewaren
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF-naar-DBC-windows
+          path: dist/PDF-naar-DBC.exe
+
+      - name: Release met exe publiceren
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-build-${{ github.run_number }}
+          name: PDF-naar-DBC Windows build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Windows-versie van de PDF -> J1939 DBC converter (commit ${{ github.sha }}).
+            Download `PDF-naar-DBC.exe` en start het bestand; installeren is niet nodig.
+          files: dist/PDF-naar-DBC.exe
